@@ -184,7 +184,7 @@ Only Azure US Government AVD profiles are accepted (gateway in `*.wvd.azure.us`)
 
 1. Plug in your reader and insert your CAC **before** launching.
 2. Open **EITaaS VDI** from your application launcher.
-3. A notification says *Connecting…*. A small **Sign in to your account** window opens.
+3. A notification says *Connecting…*. A small **Sign in to your account** window opens, along with an **EITaaS VDI keyboard shortcuts** popup that reminds you how to close the VDI (**Right Shift + D**) and the other hotkeys below. Click **Got it** when you've read it; it also closes by itself when the session ends. To stop it appearing, put `shortcuts = off` in `~/.config/eitaas-vdi/settings`.
 4. If prompted, pick your **PIV Authentication** certificate and enter your **PIN** in the *Unlock Security Device* prompt.
 5. The window changes to **Signed in. Connecting to your desktop…**. A second sign-in step follows in the same window automatically. You enter your PIN **only once** per connection.
 6. The desktop window opens and the sign-in window closes by itself. This may take 30–60 seconds, or a few minutes if your session host has to start.
@@ -337,7 +337,7 @@ Your profile and settings are kept.
 
 | Setting | Purpose |
 |---|---|
-| `~/.config/eitaas-vdi/settings` | `start = fullscreen` (default on Hyprland) or `start = windowed`; on Omarchy, `theme = default` stops the popups following your Omarchy theme |
+| `~/.config/eitaas-vdi/settings` | `start = fullscreen` (default on Hyprland) or `start = windowed`; on Omarchy, `theme = default` stops the popups following your Omarchy theme; `shortcuts = off` hides the keyboard-shortcuts popup at sign-in |
 | `~/.config/eitaas-vdi/freerdp-args` | Extra FreeRDP options, one per line; lines starting with `#` are ignored |
 | `EITAAS_VDI_BROWSER=chromium` | Use a specific browser command for sign-in |
 | `EITAAS_VDI_FREERDP=/path/to/sdl-freerdp3` | Use a specific FreeRDP build |

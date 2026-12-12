@@ -161,16 +161,24 @@ def gtk_css(palette):
     return ":root {\n" + "".join(f"  --{name}: {value};\n" for name, value in variables.items()) + "}\n" + confirm
 
 
-def themed_popup(command):
+def themed_popup(command, started=None):
     """Run a GTK popup and return its exit code, in the Omarchy theme's colors when there is one.
+
+    started, if given, is called with the popup's process as soon as it runs (to close it early).
 
     GTK takes user CSS only from $XDG_CONFIG_HOME/gtk-4.0/gtk.css, so the popup gets a throwaway
     config dir that links to everything in the real one (fonts, dconf, ...) and adds a gtk.css
     holding the palette after an import of the user's own stylesheet.
     """
+    def run(env=None):
+        proc = subprocess.Popen(command, env=env)
+        if started:
+            started(proc)
+        return proc.wait()
+
     palette = omarchy_palette()
     if not palette:
-        return subprocess.run(command, check=False).returncode
+        return run()
     real = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     runtime = private_dir(Path(os.environ.get("XDG_RUNTIME_DIR") or STATE_DIR) / APP)
     shadow = Path(tempfile.mkdtemp(prefix="gtk-config-", dir=runtime))
@@ -189,8 +197,7 @@ def themed_popup(command):
             if (own / "gtk.css").is_file():
                 css = f'@import url("{(own / "gtk.css").as_uri()}");\n'
         (gtk / "gtk.css").write_text(css + gtk_css(palette))
-        env = {**os.environ, "XDG_CONFIG_HOME": str(shadow)}
-        return subprocess.run(command, env=env, check=False).returncode
+        return run({**os.environ, "XDG_CONFIG_HOME": str(shadow)})
     finally:
         shutil.rmtree(shadow, ignore_errors=True)
 
@@ -226,6 +233,44 @@ def dialog(kind, text, title=TITLE, ok=None, cancel=None, markup=False):
     if cancel:
         command.append(f"--cancel-label={cancel}")
     return themed_popup(command) == 0
+
+
+SHORTCUTS_TITLE = f"{TITLE} keyboard shortcuts"
+SHORTCUTS = (
+    "<big><b>To close the VDI: Right Shift + D</b></big>\n"
+    "Disconnects and closes the window. Your Windows apps stay open on the server, "
+    "and your next connection picks up where you left off.\n\n"
+    "<b>Right Shift + G</b>  ·  release the keyboard so your Linux shortcuts (Super + …) work; "
+    "press it again to give the keyboard back to Windows\n"
+    "<b>Right Shift + Enter</b>  ·  toggle fullscreen\n"
+    "<b>Right Shift + M</b>  ·  minimize\n\n"
+    "<b>Done for the day?</b> Sign out inside Windows: Start → your profile picture → Sign out.\n\n"
+    "<small>Super + W and Alt + F4 don't close the VDI while it has the keyboard. "
+    "To leave fullscreen: Right Shift + G, then Super + F. "
+    "Turn this popup off with “shortcuts = off” in ~/.config/eitaas-vdi/settings.</small>"
+)
+
+
+def show_shortcuts():
+    """Show the in-session hotkeys without waiting; returns a function that closes the popup."""
+    if settings()["shortcuts"] == "off":
+        return lambda: None
+    if not shutil.which("zenity"):
+        notify("To close the VDI: Right Shift + D. Release the keyboard: Right Shift + G.")
+        return lambda: None
+    command = ["zenity", "--info", f"--title={SHORTCUTS_TITLE}", "--icon=input-keyboard",
+               "--width=560", "--ok-label=Got it", f"--text={SHORTCUTS}"]
+    procs = []
+    thread = threading.Thread(target=themed_popup, args=(command, procs.append), daemon=True)
+    thread.start()
+
+    def close():
+        for proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+        thread.join(5)  # lets themed_popup remove its throwaway config dir
+
+    return close
 
 
 def fail(message):
@@ -629,9 +674,10 @@ def setup(argv, first_run=False):
 def settings():
     """key = value lines from ~/.config/eitaas-vdi/settings.
 
-    start = fullscreen | windowed; theme = omarchy (follow the Omarchy theme) | default.
+    start = fullscreen | windowed; theme = omarchy (follow the Omarchy theme) | default;
+    shortcuts = on | off (the keyboard-shortcuts popup at sign-in).
     """
-    values = {"start": "fullscreen", "theme": "omarchy"}
+    values = {"start": "fullscreen", "theme": "omarchy", "shortcuts": "on"}
     if SETTINGS.is_file():
         for line in SETTINGS.read_text().splitlines():
             key, sep, value = line.partition("=")
@@ -828,6 +874,7 @@ def connect():
     nudged = False
     sign_in = SignIn()
     notify("Connecting… sign in with your CAC if the browser asks.")
+    close_shortcuts = show_shortcuts()
 
     buffer = b""
     while True:
@@ -883,6 +930,7 @@ def connect():
                     tail = (tail + [clean])[-10:]
         log.flush()
     sign_in.close()
+    close_shortcuts()
     code = proc.wait()
     os.close(master)
     session_profile.unlink(missing_ok=True)

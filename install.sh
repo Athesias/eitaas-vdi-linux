@@ -13,7 +13,7 @@ app_dir=$data_home/applications
 
 case ${1:-} in
 --uninstall | --purge)
-  rm -f "$bin_dir/eitaas-vdi" "$app_dir/eitaas-vdi.desktop"
+  rm -f "$bin_dir/eitaas-vdi" "$bin_dir/eitaas-vdi-aad-helper" "$app_dir/eitaas-vdi.desktop"
   if [[ $1 == --purge ]]; then
     rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/eitaas-vdi" \
       "$data_home/eitaas-vdi" \
@@ -35,6 +35,7 @@ case ${1:-} in
 esac
 
 install -Dm755 "$here/eitaas-vdi" "$bin_dir/eitaas-vdi"
+install -Dm755 "$here/eitaas-vdi-aad-helper" "$bin_dir/eitaas-vdi-aad-helper"
 mkdir -p "$app_dir"
 sed "s|@BIN@|$bin_dir/eitaas-vdi|g" "$here/eitaas-vdi.desktop.in" >"$app_dir/eitaas-vdi.desktop"
 chmod 644 "$app_dir/eitaas-vdi.desktop"

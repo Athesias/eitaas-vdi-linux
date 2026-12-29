@@ -25,6 +25,7 @@ import pty
 import re
 import select
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -48,13 +49,17 @@ BROWSER_PROFILE = DATA_DIR / "signin-browser"
 LOG = STATE_DIR / "last.log"
 
 FREERDP = os.environ.get("EITAAS_VDI_FREERDP", "sdl-freerdp3")
+AAD_HELPER = Path(__file__).resolve().parent / "eitaas-vdi-aad-helper"
 # Any Chromium-based browser that reads the shared NSS database (~/.pki/nssdb) for the CAC.
 # Flatpak and Snap browsers do not, so use a native package.
 CHROME = os.environ.get("EITAAS_VDI_BROWSER") or next(
     (b for b in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser") if shutil.which(b)),
     "google-chrome-stable",
 )
-MIN_FREERDP = (3, 16, 0)  # first release with configurable AVD scope/redirect (Azure Government)
+# first release with configurable AVD scope/redirect (Azure Government)
+MIN_FREERDP = (3, 16, 0)
+# FreeRDP 3.35 replaced the terminal redirect prompt with an external AAD auth helper.
+HELPER_FREERDP = (3, 35, 0)
 WEB_CLIENT = "https://rdweb.wvd.azure.us/arm/webclient"
 
 # Azure US Government AVD sign-in. FreeRDP defaults to the commercial cloud; these are the
@@ -321,6 +326,32 @@ def card_status():
     return "ok", "CAC reader and card present"
 
 
+def freerdp_version():
+    """The installed sdl-freerdp3 version as (major, minor, patch), or None."""
+    if not shutil.which(FREERDP):
+        return None
+    version = subprocess.run([FREERDP, "/version"], capture_output=True, text=True, check=False).stdout
+    match = re.search(r"version \S*\s*(\d+)\.(\d+)\.(\d+)", version)
+    return tuple(int(x) for x in match.groups()) if match else None
+
+
+def helper_pid_path():
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    base = Path(runtime) / APP if runtime else STATE_DIR
+    return base / "aad-helper.pid"
+
+
+def request_helper_close():
+    """Ask the FreeRDP 3.35+ AAD helper to close its sign-in browser window."""
+    try:
+        pid = int(helper_pid_path().read_text().strip())
+        if b"eitaas-vdi-aad-helper" not in Path(f"/proc/{pid}/cmdline").read_bytes():
+            return
+        os.kill(pid, signal.SIGUSR1)
+    except (OSError, ValueError):
+        pass
+
+
 def doctor(popup=False):
     checks = []
     for binary, package in ((FREERDP, "FreeRDP 3 SDL client"), (CHROME, "Google Chrome or Chromium"),
@@ -341,13 +372,14 @@ def doctor(popup=False):
     state, detail = card_status()
     checks.append((state == "ok", f"Smart card: {detail}"))
     checks.append((PROFILE.is_file(), "Profile: " + ("imported" if PROFILE.is_file() else f"missing (run: {APP} setup)")))
+    found = freerdp_version()
     if shutil.which(FREERDP):
-        version = subprocess.run([FREERDP, "/version"], capture_output=True, text=True, check=False).stdout
-        match = re.search(r"version \S*\s*(\d+)\.(\d+)\.(\d+)", version)
-        found = tuple(int(x) for x in match.groups()) if match else None
         ok = bool(found) and found >= MIN_FREERDP
         label = ".".join(map(str, found)) if found else "unknown"
         checks.append((ok, f"FreeRDP version: {label} (needs 3.16 or newer; tested with 3.31.1)"))
+        if found and found >= HELPER_FREERDP:
+            helper_ok = AAD_HELPER.is_file() and os.access(AAD_HELPER, os.X_OK)
+            checks.append((helper_ok, f"FreeRDP AAD helper: {'found' if helper_ok else f'missing or not executable ({AAD_HELPER})'}"))
     report = "\n".join(f"{'✓' if ok else '✗'}  {line}" for ok, line in checks)
     healthy = all(ok for ok, _ in checks)
     if popup:
@@ -744,6 +776,9 @@ def freerdp_command(profile, pins="", size=None):
         command.append(f"/cert:{pins}")
     if size:
         command.append(f"/size:{size[0]}x{size[1]}")
+    version = freerdp_version()
+    if version and version >= HELPER_FREERDP and AAD_HELPER.is_file():
+        command.append(f"/azure:auth-helper:{AAD_HELPER}")
     return command + extra_args()
 
 
@@ -860,6 +895,7 @@ def connect():
     fullscreen = settings()["start"] != "windowed" and hyprland()
     size = focused_monitor_size() if fullscreen else None
     command = freerdp_command(session_profile, pinned_certificates(), size)
+    helper_pid_path().unlink(missing_ok=True)
     master, slave = pty.openpty()
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=slave, stderr=slave)
     os.close(slave)
@@ -910,8 +946,12 @@ def connect():
                     log.write("FreeRDP exited during sign-in\n")
             elif line.startswith("Paste redirect URL here"):
                 continue
-            elif "Logon Info" in line and sign_in.browser:
-                sign_in.close()  # logged on to Windows; no more sign-ins expected
+            elif "Logon Info" in line:
+                # Logged on to Windows; no more sign-ins expected. Close the terminal-flow
+                # browser or ask the FreeRDP 3.35+ helper to close its browser window.
+                if sign_in.browser:
+                    sign_in.close()
+                request_helper_close()
                 log.write(redact(line) + "\n")
             elif "pressed, disconnecting RDP session" in line:
                 # The disconnect hotkey (Right Shift+D); FreeRDP then exits 131 like a failure.
@@ -932,6 +972,7 @@ def connect():
     sign_in.close()
     close_shortcuts()
     code = proc.wait()
+    helper_pid_path().unlink(missing_ok=True)
     os.close(master)
     session_profile.unlink(missing_ok=True)
     log.write(f"# exit {code}\n")

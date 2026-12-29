@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""AAD auth helper for FreeRDP 3.35+ used by eitaas-vdi.
+
+FreeRDP 3.35 replaced its terminal "Browse to ... / Paste redirect URL" prompt with an
+out-of-process JSON-RPC auth helper. Distribution packages build with all bundled helpers
+disabled, so this small bridge speaks FreeRDP's helper protocol and reuses eitaas-vdi's own
+Chrome sign-in flow (CAC via NSS/OpenSC, private browser profile, redirect capture).
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import signal
+import sys
+import threading
+import urllib.parse
+from pathlib import Path
+
+TAG = "[ERROR][eitaas-vdi.aad-helper]"
+
+sys.dont_write_bytecode = True  # don't leave __pycache__ next to the installed launcher
+
+
+def log_error(message):
+    print(f"{TAG} {message}", file=sys.stderr, flush=True)
+
+
+def load_launcher():
+    """Load the eitaas-vdi script next to this helper as a module (it has no .py suffix)."""
+    here = Path(__file__).resolve().parent
+    candidates = [
+        os.environ.get("EITAAS_VDI_LAUNCHER"),
+        str(here / "eitaas-vdi"),
+    ]
+    path = next((Path(p) for p in candidates if p and Path(p).is_file()), None)
+    if path is None:
+        raise FileNotFoundError("eitaas-vdi launcher not found")
+    loader = importlib.machinery.SourceFileLoader("eitaas_vdi_launcher", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def import_handle(arg_value):
+    """Reverse winpr_exportHandleToString() for the POSIX anonymous-pipe case ('P<hex>')."""
+    if not arg_value.startswith("P"):
+        raise ValueError(f"unsupported handle type tag in {arg_value!r}")
+    return int(arg_value[1:], 16)
+
+
+def pid_file_path():
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime) / "eitaas-vdi" / "aad-helper.pid"
+    state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return Path(state_home) / "eitaas-vdi" / "aad-helper.pid"
+
+
+class JsonRpcChannel:
+    """Newline-delimited JSON over the raw cmdIn/cmdOut pipe fds."""
+
+    def __init__(self, fd_in, fd_out):
+        self._in = os.fdopen(fd_in, "rb", buffering=0)
+        self._out = os.fdopen(fd_out, "wb", buffering=0)
+        self._out_lock = threading.Lock()
+        self._buf = b""
+
+    def read_message(self):
+        while b"\n" not in self._buf:
+            chunk = self._in.read(4096)
+            if not chunk:
+                return None
+            self._buf += chunk
+        line, _, self._buf = self._buf.partition(b"\n")
+        if not line.strip():
+            return {}
+        try:
+            return json.loads(line)
+        except ValueError:
+            return {}
+
+    def send(self, message):
+        data = (json.dumps(message) + "\n").encode()
+        with self._out_lock:
+            try:
+                self._out.write(data)
+            except (BrokenPipeError, OSError):
+                pass
+
+
+def make_result(msg_id, result):
+    return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+
+def make_error(msg_id, code, message):
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
+class Session:
+    def __init__(self, channel, launcher):
+        self.channel = channel
+        self.launcher = launcher
+        self.sign_in = launcher.SignIn()
+        self.lock = threading.Lock()
+        self.busy = False
+        self.shutting_down = False
+        self.cancelled = threading.Event()
+        self.close_requested = threading.Event()
+
+    def navigate(self, msg_id, params):
+        with self.lock:
+            if self.shutting_down:
+                self.channel.send(make_error(msg_id, 1, "shutting_down"))
+                return
+            if self.busy:
+                self.channel.send(make_error(msg_id, 1, "navigate_already_in_progress"))
+                return
+            self.busy = True
+            self.cancelled.clear()
+
+        error = None
+        redirect = None
+        try:
+            url = params.get("url", "")
+            if not self.launcher.valid_auth_url(url):
+                error = "refused_authorization_url"
+            else:
+                redirect = self.sign_in(url)
+                if self.cancelled.is_set():
+                    error = "user_cancelled"
+                elif not redirect:
+                    error = "timeout"
+                else:
+                    query = urllib.parse.parse_qs(urllib.parse.urlsplit(redirect).query)
+                    if "error" in query:
+                        error = query["error"][0]
+                        if "error_subcode" in query:
+                            error = f"{error}: {query['error_subcode'][0]}"
+                    elif "code" not in query:
+                        error = "no_authorization_code"
+        except Exception as exc:  # keep the helper alive and report the failure to FreeRDP
+            log_error(f"navigate failed: {exc}")
+            error = "helper_error"
+        finally:
+            with self.lock:
+                self.busy = False
+
+        if error:
+            log_error(f"sign-in failed: {error}")
+            self.channel.send(make_error(msg_id, 1, error))
+        else:
+            self.channel.send(make_result(msg_id, {"status": "ok", "redirect_url": redirect}))
+
+    def cancel(self):
+        self.cancelled.set()
+        self.close_requested.set()
+
+    def close_browser(self):
+        try:
+            self.sign_in.close()
+        except Exception:
+            pass
+
+    def watch_close_requests(self):
+        while not self.shutting_down:
+            if self.close_requested.wait(0.5):
+                self.close_requested.clear()
+                if not self.shutting_down:
+                    self.close_browser()
+
+    def shutdown(self, msg_id):
+        with self.lock:
+            self.shutting_down = True
+        self.cancelled.set()
+        self.close_browser()
+        self.channel.send(make_result(msg_id, None))
+
+    def prepare_exit(self):
+        with self.lock:
+            self.shutting_down = True
+        self.cancelled.set()
+        self.close_browser()
+
+
+def reader_loop(channel, session):
+    while True:
+        msg = channel.read_message()
+        if msg is None:
+            break
+        if not msg:
+            continue
+        method = msg.get("method")
+        msg_id = msg.get("id")
+        if method == "hello":
+            channel.send(make_result(
+                msg_id, {"protocol_version": 1, "helper": "eitaas-vdi-aad-helper/1.0"}))
+        elif method == "navigate":
+            threading.Thread(target=session.navigate, args=(msg_id, msg.get("params") or {}),
+                             daemon=True).start()
+        elif method == "cancel":
+            session.cancel()
+        elif method == "shutdown":
+            session.shutdown(msg_id)
+        elif method == "exit":
+            session.prepare_exit()
+            break
+
+
+def main():
+    cmd_in_arg = None
+    cmd_out_arg = None
+    for arg in sys.argv[1:]:
+        if arg.startswith("--cmdInFd="):
+            cmd_in_arg = arg[len("--cmdInFd="):]
+        elif arg.startswith("--cmdOutFd="):
+            cmd_out_arg = arg[len("--cmdOutFd="):]
+    if not cmd_in_arg or not cmd_out_arg:
+        print(f"usage: {sys.argv[0]} --cmdInFd=<handle> --cmdOutFd=<handle>", file=sys.stderr)
+        return 1
+    try:
+        fd_in = import_handle(cmd_in_arg)
+        fd_out = import_handle(cmd_out_arg)
+    except ValueError as exc:
+        log_error(str(exc))
+        return 1
+
+    try:
+        launcher = load_launcher()
+    except Exception as exc:
+        log_error(f"could not load eitaas-vdi launcher: {exc}")
+        return 1
+
+    channel = JsonRpcChannel(fd_in, fd_out)
+    session = Session(channel, launcher)
+    threading.Thread(target=session.watch_close_requests, daemon=True).start()
+
+    # eitaas-vdi asks the browser to close once Windows logon starts (Logon Info in the log).
+    def request_close(_signum, _frame):
+        session.close_requested.set()
+    signal.signal(signal.SIGUSR1, request_close)
+
+    pid_path = pid_file_path()
+    try:
+        pid_path.parent.mkdir(parents=True, exist_ok=True)
+        pid_path.parent.chmod(0o700)
+        pid_path.write_text(f"{os.getpid()}\n")
+        pid_path.chmod(0o600)
+    except OSError:
+        pid_path = None
+    try:
+        reader_loop(channel, session)
+    finally:
+        session.close_browser()
+        if pid_path:
+            try:
+                if pid_path.read_text().strip() == str(os.getpid()):
+                    pid_path.unlink()
+            except OSError:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

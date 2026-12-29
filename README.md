@@ -6,7 +6,7 @@ Microsoft's own client, the *Windows App*, has no Linux version. The AVD web cli
 
 - **FreeRDP 3** (`sdl-freerdp3`) runs the remote desktop natively on Wayland or X11 and redirects your CAC over PC/SC.
 - **Your normal Chrome/Chromium CAC setup** handles the Microsoft sign-in, so certificate selection and the PIN prompt work the same way they do on any CAC-enabled site.
-- **A small launcher** (one Python file, standard library only) connects the two. It adds a desktop entry, a first-run setup, popups for problems, and a redacted log.
+- **A small launcher and AAD auth helper** (two Python files, standard library only) connect the two. The launcher adds a desktop entry, a first-run setup, popups for problems, and a redacted log.
 
 > [!IMPORTANT]
 > This is an **unofficial, community-made tool**. It isn't produced, endorsed or supported by the Department of the Air Force, the DoD, Microsoft, or the EITaaS program and its service center. It connects to the same AVD service and uses the same CAC sign-in as the official clients. **Check with your unit's cybersecurity office/ISSM** that accessing the VDI this way from your device is allowed before you use it.
@@ -16,7 +16,7 @@ Microsoft's own client, the *Windows App*, has no Linux version. The AVD web cli
 | | |
 |---|---|
 | Tested | Arch Linux / [Omarchy](https://omarchy.org) (Hyprland, Wayland), FreeRDP 3.31.1, Google Chrome, single monitor. CAC sign-in, CAC passthrough into the session, and disconnect are verified on the real VDI. |
-| Should work | Any distribution with **FreeRDP ≥ 3.16** built with AAD and PC/SC support, a native (non-Flatpak/Snap) Chrome or Chromium, and pcsc-lite + OpenSC. |
+| Should work | Any distribution with **FreeRDP ≥ 3.16** built with AAD and PC/SC support, a native (non-Flatpak/Snap) Chrome or Chromium, and pcsc-lite + OpenSC. FreeRDP 3.35+ uses the bundled AAD auth helper automatically. |
 | Won't work | FreeRDP 2.x or 3.x older than 3.16 (e.g. Ubuntu 24.04's `freerdp3-sdl` 3.5). Flatpak or Snap browsers, which can't see the CAC module in `~/.pki/nssdb`. |
 
 `eitaas-vdi doctor` checks all of this for you.
@@ -48,6 +48,7 @@ Then open **EITaaS VDI** from your application launcher. The first launch walks 
 ```
 
 - **Azure US Government endpoints.** FreeRDP defaults to the commercial cloud. The launcher points it at `login.microsoftonline.us` with the `www.wvd.azure.us` scope.
+- **FreeRDP 3.35+ AAD helper.** FreeRDP 3.35 replaced its terminal sign-in prompt with an out-of-process JSON-RPC AAD auth helper, and distribution packages ship with their bundled helpers disabled. On 3.35+ the launcher passes `/azure:auth-helper:` pointing at `eitaas-vdi-aad-helper`, which speaks that protocol and drives the same sign-in browser described below. Older FreeRDP versions keep using the terminal redirect prompt.
 - **One sign-in window, one PIN.** FreeRDP asks for two tokens (the gateway, then the session host). Both run in the same sign-in window, which keeps your CAC unlocked and the Microsoft session alive, so you enter your PIN once. The window shows a "connecting" page in between and closes once Windows logs you on.
 - **Separate sign-in browser profile.** The sign-in browser uses its own profile (`~/.local/share/eitaas-vdi/signin-browser`), so it never touches your everyday browser. `eitaas-vdi signout` deletes it.
 - **Profile import.** `.rdpw` files are checked on import (must be an ARM/AVD profile with a `*.wvd.azure.us` gateway) and stored with mode `0600`.
@@ -58,7 +59,7 @@ Then open **EITaaS VDI** from your application launcher. The first launch walks 
 
 ### FreeRDP issues it works around
 
-These are real FreeRDP 3.30–3.32 behaviors that otherwise break AVD on Linux:
+These are real FreeRDP 3.30–3.35 behaviors that otherwise break AVD on Linux:
 
 | Problem | What eitaas-vdi does |
 |---|---|
@@ -67,6 +68,7 @@ These are real FreeRDP 3.30–3.32 behaviors that otherwise break AVD on Linux:
 | Profiles set `use multimon` + `singlemoninwindowedmode`. FreeRDP ignores the latter and fails with 64×64 "monitors" (exit 136). | The session copy uses one monitor, unless you ask for multi-monitor in `freerdp-args`. |
 | On Wayland, FreeRDP's SDL3 client measures monitors from its not-yet-sized window (64×64), so its own fullscreen (`/f`) and `/multimon` fail the pre-connect check. | On Hyprland the session is sized to the focused monitor (`/size:`) and Hyprland fullscreens the window when it appears. Windows starts at the right resolution. |
 | FreeRDP never sends the window's size when the resize channel comes up, so a window a tiling WM resized at startup stays a 1024×768 box. | Windowed mode on Hyprland: re-tiles the window once at that moment so the real size is sent. Other desktops: resize the window once. |
+| FreeRDP 3.35 removed the terminal sign-in prompt and requires an external AAD auth helper. Distribution packages build with all bundled helpers disabled (`WITH_XDG_AAD_AUTH_HELPER=OFF`, etc.), so sign-in fails with `aad-auth-helper: no helper application detected`. | Ships `eitaas-vdi-aad-helper`, a small helper that speaks FreeRDP's JSON-RPC protocol and reuses the launcher's Chrome sign-in flow. The launcher passes it via `/azure:auth-helper:` on FreeRDP 3.35+. |
 | The Right Shift+D disconnect exits with the same code as a failed connection (131). | Recognizes the hotkey in the log and doesn't report an error. |
 
 ## Files
@@ -74,6 +76,7 @@ These are real FreeRDP 3.30–3.32 behaviors that otherwise break AVD on Linux:
 | Path | What |
 |---|---|
 | `eitaas-vdi` | The launcher (Python 3, standard library only) |
+| `eitaas-vdi-aad-helper` | FreeRDP 3.35+ AAD auth helper backed by the launcher's sign-in browser |
 | `eitaas-vdi.desktop.in` | Launcher entry template; `install.sh` fills in the path |
 | `install.sh` | Per-user install, update, `--uninstall`, `--purge` |
 | `hyprland/eitaas-vdi.lua` | Optional Hyprland rules that float the sign-in window and the CAC PIN dialog |
